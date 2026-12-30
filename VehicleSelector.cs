@@ -15,6 +15,9 @@ public class VehicleSelector : Script
     {
         public int Model, Primary, Secondary, Pearl, Rim, WheelType, Tint;
         public string Plate = "";
+        public bool HasHome;
+        public Vector3 Home;
+        public float Heading;
         public int[] Mods = new int[ModSlots];
     }
 
@@ -33,8 +36,7 @@ public class VehicleSelector : Script
     int holdStart = -1;
     bool latched;
     string active;
-    bool pending;
-    int nextTry, tries;
+    int nextCheck;
 
     public VehicleSelector()
     {
@@ -52,7 +54,6 @@ public class VehicleSelector : Script
         catch (Exception ex)
         {
             Show("VehicleSelector error: " + ex.Message);
-            pending = false;
         }
     }
 
@@ -75,15 +76,17 @@ public class VehicleSelector : Script
         if (who != active)
         {
             active = who;
-            pending = slots.ContainsKey(who);
-            tries = 0;
-            nextTry = Game.GameTime + 2000;
+            nextCheck = Game.GameTime + 2000;
             holdStart = -1;
         }
 
         HandleHold(ped, who);
 
-        if (pending && Game.GameTime >= nextTry) Restore(ped, who);
+        if (Game.GameTime >= nextCheck)
+        {
+            nextCheck = Game.GameTime + 1000;
+            KeepAtHome(ped, who);
+        }
 
         if (Game.GameTime >= nextMarker)
         {
@@ -180,9 +183,11 @@ public class VehicleSelector : Script
             throw;
         }
         v.IsPersistent = true;
+        Vehicle previous;
+        if (spawned.TryGetValue(who, out previous) && previous != null && previous.Exists() &&
+            previous.Handle != v.Handle) previous.Delete();
         spawned[who] = v;
-        pending = false;
-        Show("Vehicle saved for " + who + ".");
+        Show("Vehicle saved for " + who + ". This spot is now its parking space.");
     }
 
     Saved Capture(Vehicle v)
@@ -190,6 +195,9 @@ public class VehicleSelector : Script
         int h = v.Handle;
         Saved s = new Saved();
         s.Model = v.Model.Hash;
+        s.Home = v.Position;
+        s.Heading = v.Heading;
+        s.HasHome = true;
 
         OutputArgument a = new OutputArgument(), b = new OutputArgument();
         Function.Call(Hash.GET_VEHICLE_COLOURS, h, a, b);
@@ -236,54 +244,66 @@ public class VehicleSelector : Script
         Function.Call(Hash.SET_VEHICLE_NUMBER_PLATE_TEXT, h, s.Plate);
     }
 
-    void Restore(Ped ped, string who)
+    // The saved car lives at its parking space, like the game's own personal car.
+    void KeepAtHome(Ped ped, string who)
     {
-        nextTry = Game.GameTime + 3000;
-        if (!Game.Player.CanControlCharacter) return;
+        Saved s;
+        if (!slots.TryGetValue(who, out s) || !s.HasHome || !Game.Player.CanControlCharacter) return;
 
-        Vehicle old;
-        if (spawned.TryGetValue(who, out old) && old != null && old.Exists() && !old.IsDead)
+        Vehicle car;
+        spawned.TryGetValue(who, out car);
+        if (car != null && car.Exists())
         {
-            if (old.Position.DistanceTo(ped.Position) < 200f) { pending = false; return; }
+            Vehicle current = ped.CurrentVehicle;
+            bool sittingInIt = current != null && current.Handle == car.Handle;
+            float away = car.Position.DistanceTo(ped.Position);
+
+            // Left far behind or wrecked: remove it so that it returns home.
+            if (!sittingInIt && (away > 250f || (car.IsDead && away > 40f)))
+            {
+                car.Delete();
+                car = null;
+            }
         }
+        else car = null;
 
-        // Wait until the player is on foot and outdoors.
-        if (ped.IsInVehicle()) return;
-        if (Function.Call<int>(Hash.GET_INTERIOR_FROM_ENTITY, ped.Handle) != 0) return;
+        if (s.Home.DistanceTo(ped.Position) > 150f) return;
 
-        Saved s = slots[who];
+        RemoveOriginalCar(ped, who, s, car);
+        if (car != null) return;
+
         Model model = new Model(s.Model);
-        if (!model.IsInCdImage || !model.IsVehicle)
-        {
-            Show(who + "'s saved vehicle is not available in this game.");
-            pending = false;
-            return;
-        }
-
-        Vector3 near = ped.Position + ped.ForwardVector * 6f;
-        OutputArgument outPos = new OutputArgument(), outHeading = new OutputArgument();
-        bool found = Function.Call<bool>(Hash.GET_CLOSEST_VEHICLE_NODE_WITH_HEADING,
-            near.X, near.Y, near.Z, outPos, outHeading, 1, 3f, 0f);
-        Vector3 pos = found ? outPos.GetResult<Vector3>() : near;
-        if (pos.DistanceTo(ped.Position) > 100f) return;
+        if (!model.IsInCdImage || !model.IsVehicle) return;
 
         Vehicle v = null;
-        if (model.Request(1000)) v = World.CreateVehicle(model, pos, found ? outHeading.GetResult<float>() : ped.Heading);
+        if (model.Request(1000)) v = World.CreateVehicle(model, s.Home, s.Heading);
         model.MarkAsNoLongerNeeded();
+        if (v == null || !v.Exists()) return;
 
-        if (v == null || !v.Exists())
-        {
-            if (++tries >= 3) { pending = false; Show("Could not spawn " + who + "'s vehicle."); }
-            return;
-        }
-
-        if (old != null && old.Exists() && old != ped.CurrentVehicle) old.Delete();
-        v.PlaceOnGround();
         Apply(v, s);
         v.IsPersistent = true;
         spawned[who] = v;
-        pending = false;
-        Show(who + "'s vehicle is nearby.");
+    }
+
+    // Removes the character's original car if the game puts it in the saved parking space.
+    void RemoveOriginalCar(Ped ped, string who, Saved s, Vehicle mine)
+    {
+        string[] names = who == "Franklin" ? new[] { "buffalo2", "bagger" } :
+                         who == "Michael" ? new[] { "tailgater" } : new[] { "bodhi2" };
+
+        foreach (Vehicle other in World.GetNearbyVehicles(s.Home, 8f))
+        {
+            if (mine != null && other.Handle == mine.Handle) continue;
+            if (ped.CurrentVehicle != null && other.Handle == ped.CurrentVehicle.Handle) continue;
+
+            foreach (string name in names)
+            {
+                if (other.Model.Hash != new Model(name).Hash) continue;
+                other.IsPersistent = true;
+                other.Delete();
+                break;
+            }
+        }
     }
 
     static void Show(string text) { GTA.UI.Notification.PostTicker(text, false, true); }
@@ -310,13 +330,18 @@ public class VehicleSelector : Script
         {
             Saved s = pair.Value;
             string numbers = string.Join("|", new[] { s.Model, s.Primary, s.Secondary, s.Pearl, s.Rim, s.WheelType, s.Tint });
-            lines.Add(pair.Key + "|" + numbers + "|" + string.Join(",", s.Mods) + "|" + s.Plate.Replace("|", ""));
+            lines.Add(pair.Key + "|" + numbers + "|" + string.Join(",", s.Mods) + "|" + s.Plate.Replace("|", "") +
+                      "|" + Text(s.Home.X) + "|" + Text(s.Home.Y) + "|" + Text(s.Home.Z) + "|" + Text(s.Heading));
         }
         string temp = savePath + ".tmp";
         File.WriteAllLines(temp, lines.ToArray());
         File.Copy(temp, savePath, true);
         File.Delete(temp);
     }
+
+    static string Text(float value) { return value.ToString("R", CultureInfo.InvariantCulture); }
+
+    static float Number(string text) { return float.Parse(text, CultureInfo.InvariantCulture); }
 
     void LoadSlots()
     {
@@ -326,7 +351,7 @@ public class VehicleSelector : Script
             try
             {
                 string[] p = line.Split('|');
-                if (p.Length != 10) continue;
+                if (p.Length != 10 && p.Length != 14) continue;
                 Saved s = new Saved();
                 int[] n = new int[7];
                 for (int i = 0; i < 7; i++) n[i] = int.Parse(p[i + 1], CultureInfo.InvariantCulture);
@@ -335,6 +360,12 @@ public class VehicleSelector : Script
                 string[] mods = p[8].Split(',');
                 for (int i = 0; i < ModSlots; i++) s.Mods[i] = int.Parse(mods[i], CultureInfo.InvariantCulture);
                 s.Plate = p[9];
+                if (p.Length == 14)
+                {
+                    s.Home = new Vector3(Number(p[10]), Number(p[11]), Number(p[12]));
+                    s.Heading = Number(p[13]);
+                    s.HasHome = true;
+                }
                 slots[p[0]] = s;
             }
             catch (Exception) { /* skip a damaged line, keep the other slots */ }

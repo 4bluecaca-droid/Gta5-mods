@@ -21,6 +21,11 @@ public class VehicleSelector : Script
     readonly Dictionary<string, Saved> slots = new Dictionary<string, Saved>();
     readonly Dictionary<string, Vehicle> spawned = new Dictionary<string, Vehicle>();
 
+    Blip marker;
+    string markerOwner;
+    int nextMarker;
+    readonly Dictionary<int, int> hidden = new Dictionary<int, int>();
+
     string savePath;
     bool useHorn = true;
     int holdMs = 2000;
@@ -38,6 +43,7 @@ public class VehicleSelector : Script
         LoadSlots();
         Interval = 0;
         Tick += OnTick;
+        Aborted += (sender, e) => ClearMarker();
     }
 
     void OnTick(object sender, EventArgs e)
@@ -78,6 +84,64 @@ public class VehicleSelector : Script
         HandleHold(ped, who);
 
         if (pending && Game.GameTime >= nextTry) Restore(ped, who);
+
+        if (Game.GameTime >= nextMarker)
+        {
+            nextMarker = Game.GameTime + 500;
+            UpdateMarker(ped, who);
+        }
+    }
+
+    // Puts a map icon on the saved car and hides the game's own personal vehicle icon.
+    void UpdateMarker(Ped ped, string who)
+    {
+        Vehicle car;
+        if (!spawned.TryGetValue(who, out car) || car == null || !car.Exists() || car.IsDead)
+        {
+            ClearMarker();
+            return;
+        }
+
+        if (marker == null || !marker.Exists() || markerOwner != who)
+        {
+            if (marker != null && marker.Exists()) marker.Delete();
+            marker = car.AddBlip();
+            marker.Sprite = BlipSprite.PersonalVehicleCar;
+            marker.Color = who == "Michael" ? BlipColor.Michael :
+                           who == "Trevor" ? BlipColor.Trevor : BlipColor.Franklin;
+            marker.Name = who + "'s vehicle";
+            markerOwner = who;
+        }
+        else if (marker.Entity == null || marker.Entity.Handle != car.Handle)
+        {
+            marker.Delete();
+            marker = null;
+            return;
+        }
+
+        // Like the normal personal car, no icon while you are sitting in it.
+        marker.Alpha = ped.CurrentVehicle != null && ped.CurrentVehicle.Handle == car.Handle ? 0 : 255;
+
+        foreach (Blip other in World.GetAllBlips(new[] { BlipSprite.PersonalVehicleCar, BlipSprite.PersonalVehicleBike }))
+        {
+            if (other.Handle == marker.Handle || other.Alpha == 0) continue;
+            hidden[other.Handle] = other.Alpha;
+            other.Alpha = 0;
+        }
+    }
+
+    void ClearMarker()
+    {
+        if (marker != null && marker.Exists()) marker.Delete();
+        marker = null;
+        if (hidden.Count == 0) return;
+
+        foreach (Blip other in World.GetAllBlips(new[] { BlipSprite.PersonalVehicleCar, BlipSprite.PersonalVehicleBike }))
+        {
+            int alpha;
+            if (hidden.TryGetValue(other.Handle, out alpha)) other.Alpha = alpha;
+        }
+        hidden.Clear();
     }
 
     static string Who(Ped ped)

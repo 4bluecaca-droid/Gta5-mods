@@ -24,8 +24,7 @@ public class VehicleSelector : Script
     readonly Dictionary<string, Saved> slots = new Dictionary<string, Saved>();
     readonly Dictionary<string, Vehicle> spawned = new Dictionary<string, Vehicle>();
 
-    Blip marker;
-    string markerOwner;
+    readonly Dictionary<string, Blip> markers = new Dictionary<string, Blip>();
     int nextMarker;
     readonly Dictionary<int, int> hidden = new Dictionary<int, int>();
 
@@ -45,7 +44,7 @@ public class VehicleSelector : Script
         LoadSlots();
         Interval = 0;
         Tick += OnTick;
-        Aborted += (sender, e) => ClearMarker();
+        Aborted += (sender, e) => ClearMarkers();
     }
 
     void OnTick(object sender, EventArgs e)
@@ -97,65 +96,91 @@ public class VehicleSelector : Script
         {
             nextCheck = Game.GameTime + 1000;
             KeepAtHome(ped, who);
+            if (who == "Franklin") KeepAtHome(ped, "FranklinBike");
         }
 
         if (Game.GameTime >= nextMarker)
         {
             nextMarker = Game.GameTime + 500;
-            UpdateMarker(ped, who);
+            UpdateMarkers(ped, who);
         }
     }
 
-    // Puts a map icon on the saved car and hides the game's own personal vehicle icon.
-    void UpdateMarker(Ped ped, string who)
+    static string Owner(string slot) { return slot == "FranklinBike" ? "Franklin" : slot; }
+
+    static BlipSprite IconFor(string slot)
     {
-        Vehicle car;
-        if (!spawned.TryGetValue(who, out car) || car == null || !car.Exists() || car.IsDead)
-        {
-            ClearMarker();
-            return;
-        }
-
-        if (marker == null || !marker.Exists() || markerOwner != who)
-        {
-            if (marker != null && marker.Exists()) marker.Delete();
-            marker = car.AddBlip();
-            marker.Sprite = BlipSprite.PersonalVehicleCar;
-            marker.Color = who == "Michael" ? BlipColor.Michael :
-                           who == "Trevor" ? BlipColor.Trevor : BlipColor.Franklin;
-            marker.Name = who + "'s vehicle";
-            markerOwner = who;
-        }
-        else if (marker.Entity == null || marker.Entity.Handle != car.Handle)
-        {
-            marker.Delete();
-            marker = null;
-            return;
-        }
-
-        // Like the normal personal car, no icon while you are sitting in it.
-        marker.Alpha = ped.CurrentVehicle != null && ped.CurrentVehicle.Handle == car.Handle ? 0 : 255;
-
-        foreach (Blip other in World.GetAllBlips(new[] { BlipSprite.PersonalVehicleCar, BlipSprite.PersonalVehicleBike }))
-        {
-            if (other.Handle == marker.Handle || other.Alpha == 0) continue;
-            hidden[other.Handle] = other.Alpha;
-            other.Alpha = 0;
-        }
+        return slot == "FranklinBike" ? BlipSprite.PersonalVehicleBike : BlipSprite.PersonalVehicleCar;
     }
 
-    void ClearMarker()
+    // Map icons for the saved car and bike. Only the matching original icon is hidden.
+    void UpdateMarkers(Ped ped, string who)
     {
-        if (marker != null && marker.Exists()) marker.Delete();
-        marker = null;
-        if (hidden.Count == 0) return;
-
-        foreach (Blip other in World.GetAllBlips(new[] { BlipSprite.PersonalVehicleCar, BlipSprite.PersonalVehicleBike }))
+        foreach (string slot in new[] { "Franklin", "FranklinBike", "Michael", "Trevor" })
         {
+            Vehicle car;
+            bool show = Owner(slot) == who && spawned.TryGetValue(slot, out car) &&
+                        car != null && car.Exists() && !car.IsDead;
+            Blip marker;
+            markers.TryGetValue(slot, out marker);
+
+            if (!show)
+            {
+                if (marker != null && marker.Exists()) marker.Delete();
+                markers.Remove(slot);
+                continue;
+            }
+
+            car = spawned[slot];
+            if (marker == null || !marker.Exists() || marker.Entity == null || marker.Entity.Handle != car.Handle)
+            {
+                if (marker != null && marker.Exists()) marker.Delete();
+                marker = car.AddBlip();
+                marker.Sprite = IconFor(slot);
+                marker.Color = who == "Michael" ? BlipColor.Michael :
+                               who == "Trevor" ? BlipColor.Trevor : BlipColor.Franklin;
+                marker.Name = who + (slot == "FranklinBike" ? "'s bike" : "'s vehicle");
+                markers[slot] = marker;
+            }
+
+            // No icon while you are sitting on it.
+            marker.Alpha = ped.CurrentVehicle != null && ped.CurrentVehicle.Handle == car.Handle ? 0 : 255;
+        }
+
+        HideOriginalIcons(who, BlipSprite.PersonalVehicleCar, markers.ContainsKey(who));
+        HideOriginalIcons(who, BlipSprite.PersonalVehicleBike, who == "Franklin" && markers.ContainsKey("FranklinBike"));
+    }
+
+    void HideOriginalIcons(string who, BlipSprite sprite, bool hide)
+    {
+        foreach (Blip other in World.GetAllBlips(new[] { sprite }))
+        {
+            bool ours = false;
+            foreach (Blip marker in markers.Values)
+                if (marker.Handle == other.Handle) ours = true;
+            if (ours) continue;
+
             int alpha;
-            if (hidden.TryGetValue(other.Handle, out alpha)) other.Alpha = alpha;
+            if (hide && other.Alpha != 0)
+            {
+                hidden[other.Handle] = other.Alpha;
+                other.Alpha = 0;
+            }
+            else if (!hide && hidden.TryGetValue(other.Handle, out alpha))
+            {
+                other.Alpha = alpha;
+                hidden.Remove(other.Handle);
+            }
         }
-        hidden.Clear();
+    }
+
+    void ClearMarkers()
+    {
+        foreach (Blip marker in markers.Values)
+            if (marker != null && marker.Exists()) marker.Delete();
+        markers.Clear();
+        HideOriginalIcons("", BlipSprite.PersonalVehicleCar, false);
+        HideOriginalIcons("", BlipSprite.PersonalVehicleBike, false);
     }
 
     static string Who(Ped ped)
@@ -183,9 +208,15 @@ public class VehicleSelector : Script
         latched = true;
         if (v == null || !v.Exists()) { Show("Sit in a vehicle first."); return; }
 
+        int hash = v.Model.Hash;
+        bool bike = Function.Call<bool>(Hash.IS_THIS_MODEL_A_BIKE, hash) ||
+                    Function.Call<bool>(Hash.IS_THIS_MODEL_A_BICYCLE, hash);
+        if (bike && who != "Franklin") { Show("Only Franklin can save a bike."); return; }
+        string slot = bike ? "FranklinBike" : who;
+
         Saved s = Capture(v);
         Saved old;
-        bool had = slots.TryGetValue(who, out old);
+        bool had = slots.TryGetValue(slot, out old);
         if (had && old.HasHome)
         {
             // Picking a different car keeps the original car's parking spot.
@@ -193,19 +224,19 @@ public class VehicleSelector : Script
             s.Heading = old.Heading;
             s.HasHome = true;
         }
-        slots[who] = s;
+        slots[slot] = s;
         try { WriteSlots(); }
         catch
         {
-            if (had) slots[who] = old; else slots.Remove(who);
+            if (had) slots[slot] = old; else slots.Remove(slot);
             throw;
         }
         v.IsPersistent = true;
         Vehicle previous;
-        if (spawned.TryGetValue(who, out previous) && previous != null && previous.Exists() &&
+        if (spawned.TryGetValue(slot, out previous) && previous != null && previous.Exists() &&
             previous.Handle != v.Handle) previous.Delete();
-        spawned[who] = v;
-        Show("Vehicle saved for " + who + ".");
+        spawned[slot] = v;
+        Show((bike ? "Bike" : "Car") + " saved for " + who + ".");
     }
 
     Saved Capture(Vehicle v)
@@ -300,7 +331,8 @@ public class VehicleSelector : Script
 
     static string[] OriginalModels(string who)
     {
-        if (who == "Franklin") return new[] { "buffalo2", "bagger" };
+        if (who == "Franklin") return new[] { "buffalo2" };
+        if (who == "FranklinBike") return new[] { "bagger" };
         if (who == "Michael") return new[] { "tailgater" };
         return new[] { "bodhi2" };
     }
@@ -370,7 +402,7 @@ public class VehicleSelector : Script
             Ped ped = Game.Player.Character;
             Vehicle current = ped.CurrentVehicle;
             bool inUse = (current != null && current.Handle == car.Handle) ||
-                         (active == who && car.Position.DistanceTo(ped.Position) < 100f);
+                         (active == Owner(who) && car.Position.DistanceTo(ped.Position) < 100f);
             if (!inUse)
             {
                 car.Position = s.Home;

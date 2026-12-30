@@ -36,7 +36,7 @@ public class VehicleSelector : Script
     int holdStart = -1;
     bool latched;
     string active;
-    int nextCheck;
+    int nextCheck, nextSwap;
 
     public VehicleSelector()
     {
@@ -59,8 +59,19 @@ public class VehicleSelector : Script
 
     void Update()
     {
-        if (Game.IsLoading || !Function.Call<bool>(Hash.IS_SCREEN_FADED_IN) ||
-            Function.Call<bool>(Hash.IS_PLAYER_SWITCH_IN_PROGRESS))
+        if (Game.IsLoading) { active = null; holdStart = -1; return; }
+
+        bool switching = !Function.Call<bool>(Hash.IS_SCREEN_FADED_IN) ||
+                         Function.Call<bool>(Hash.IS_PLAYER_SWITCH_IN_PROGRESS);
+
+        // Runs during the switch too, so the original car is swapped before you see it.
+        if (switching || Game.GameTime >= nextSwap)
+        {
+            nextSwap = Game.GameTime + 100;
+            SwapOriginalCars();
+        }
+
+        if (switching)
         {
             active = null;
             holdStart = -1;
@@ -175,6 +186,13 @@ public class VehicleSelector : Script
         Saved s = Capture(v);
         Saved old;
         bool had = slots.TryGetValue(who, out old);
+        if (had && old.HasHome)
+        {
+            // Picking a different car keeps the original car's parking spot.
+            s.Home = old.Home;
+            s.Heading = old.Heading;
+            s.HasHome = true;
+        }
         slots[who] = s;
         try { WriteSlots(); }
         catch
@@ -187,7 +205,7 @@ public class VehicleSelector : Script
         if (spawned.TryGetValue(who, out previous) && previous != null && previous.Exists() &&
             previous.Handle != v.Handle) previous.Delete();
         spawned[who] = v;
-        Show("Vehicle saved for " + who + ". This spot is now its parking space.");
+        Show("Vehicle saved for " + who + ".");
     }
 
     Saved Capture(Vehicle v)
@@ -195,9 +213,6 @@ public class VehicleSelector : Script
         int h = v.Handle;
         Saved s = new Saved();
         s.Model = v.Model.Hash;
-        s.Home = v.Position;
-        s.Heading = v.Heading;
-        s.HasHome = true;
 
         OutputArgument a = new OutputArgument(), b = new OutputArgument();
         Function.Call(Hash.GET_VEHICLE_COLOURS, h, a, b);
@@ -269,7 +284,6 @@ public class VehicleSelector : Script
 
         if (s.Home.DistanceTo(ped.Position) > 150f) return;
 
-        RemoveOriginalCar(ped, who, s, car);
         if (car != null) return;
 
         Model model = new Model(s.Model);
@@ -277,7 +291,6 @@ public class VehicleSelector : Script
 
         Vehicle v = null;
         if (model.Request(1000)) v = World.CreateVehicle(model, s.Home, s.Heading);
-        model.MarkAsNoLongerNeeded();
         if (v == null || !v.Exists()) return;
 
         Apply(v, s);
@@ -285,25 +298,93 @@ public class VehicleSelector : Script
         spawned[who] = v;
     }
 
-    // Removes the character's original car if the game puts it in the saved parking space.
-    void RemoveOriginalCar(Ped ped, string who, Saved s, Vehicle mine)
+    static string[] OriginalModels(string who)
     {
-        string[] names = who == "Franklin" ? new[] { "buffalo2", "bagger" } :
-                         who == "Michael" ? new[] { "tailgater" } : new[] { "bodhi2" };
+        if (who == "Franklin") return new[] { "buffalo2", "bagger" };
+        if (who == "Michael") return new[] { "tailgater" };
+        return new[] { "bodhi2" };
+    }
 
-        foreach (Vehicle other in World.GetNearbyVehicles(s.Home, 8f))
+    // Whenever the game parks an original car, put the chosen car in its place.
+    void SwapOriginalCars()
+    {
+        if (slots.Count == 0) return;
+        Vehicle[] all = null;
+
+        foreach (string who in new List<string>(slots.Keys))
         {
-            if (mine != null && other.Handle == mine.Handle) continue;
-            if (ped.CurrentVehicle != null && other.Handle == ped.CurrentVehicle.Handle) continue;
+            Saved s = slots[who];
+            Model mine = new Model(s.Model);
+            if (!mine.IsInCdImage || !mine.IsVehicle) continue;
+            mine.Request(); // kept loaded so the swap is instant
 
-            foreach (string name in names)
+            if (all == null) all = World.GetAllVehicles();
+            foreach (Vehicle other in all)
             {
-                if (other.Model.Hash != new Model(name).Hash) continue;
+                if (!IsOriginalCar(other, who)) continue;
+
+                // Hide it at once, even if the new car needs another moment to load.
+                Function.Call(Hash.SET_ENTITY_VISIBLE, other.Handle, false, false);
+                if (!mine.IsLoaded) continue;
+
+                Vector3 spot = other.Position;
+                float heading = other.Heading;
                 other.IsPersistent = true;
                 other.Delete();
-                break;
+
+                if (!s.HasHome || s.Home.DistanceTo(spot) > 1f)
+                {
+                    s.Home = spot;
+                    s.Heading = heading;
+                    s.HasHome = true;
+                    WriteSlots();
+                }
+                ParkAt(who, s, mine);
             }
         }
+    }
+
+    bool IsOriginalCar(Vehicle car, string who)
+    {
+        if (car == null || !car.Exists()) return false;
+
+        foreach (Vehicle ours in spawned.Values)
+            if (ours != null && ours.Exists() && ours.Handle == car.Handle) return false;
+
+        // Ignore traffic and anything being driven.
+        if (!Function.Call<bool>(Hash.IS_ENTITY_A_MISSION_ENTITY, car.Handle)) return false;
+        if (car.Driver != null || car.Speed > 0.5f) return false;
+        Vehicle current = Game.Player.Character.CurrentVehicle;
+        if (current != null && current.Handle == car.Handle) return false;
+
+        foreach (string name in OriginalModels(who))
+            if (car.Model.Hash == new Model(name).Hash) return true;
+        return false;
+    }
+
+    void ParkAt(string who, Saved s, Model model)
+    {
+        Vehicle car;
+        if (spawned.TryGetValue(who, out car) && car != null && car.Exists() && !car.IsDead)
+        {
+            Ped ped = Game.Player.Character;
+            Vehicle current = ped.CurrentVehicle;
+            bool inUse = (current != null && current.Handle == car.Handle) ||
+                         (active == who && car.Position.DistanceTo(ped.Position) < 100f);
+            if (!inUse)
+            {
+                car.Position = s.Home;
+                car.Heading = s.Heading;
+            }
+            return;
+        }
+
+        if (car != null && car.Exists()) car.Delete();
+        Vehicle v = World.CreateVehicle(model, s.Home, s.Heading);
+        if (v == null || !v.Exists()) return;
+        Apply(v, s);
+        v.IsPersistent = true;
+        spawned[who] = v;
     }
 
     static void Show(string text) { GTA.UI.Notification.PostTicker(text, false, true); }
